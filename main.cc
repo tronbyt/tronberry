@@ -504,6 +504,8 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
+  std::cerr << FIRMWARE_TYPE " version " FIRMWARE_VERSION << std::endl;
+
   bool use_websocket = false;
   std::string url = argv[1];
   size_t scheme_end = url.find("://");
@@ -585,9 +587,29 @@ int main(int argc, char *argv[]) {
 
   auto add_to_queue = [&](ResponseData response) {
     std::unique_lock<std::mutex> lock(queue_mutex);
-    state.queue_not_full.wait(lock, [&]() {
-      return response_queue.size() < max_queue_size || !state.running;
-    });
+    if (use_websocket) {
+      // Never block the WebSocket receive thread. If it stops reading, every
+      // image the server sends piles up in the kernel socket buffers (several
+      // MB) and the display falls arbitrarily far behind real time. When the
+      // queue is full the server has gotten ahead of us, so drop the oldest
+      // (stalest) queued image instead.
+      while (response_queue.size() >= max_queue_size) {
+        ResponseData dropped = std::move(response_queue.front());
+        response_queue.pop_front();
+        std::cerr << "Display queue full, dropping stale image (counter "
+                  << dropped.counter << ")" << std::endl;
+        // Keep a pending notification sound rather than losing it.
+        if (!dropped.sound_url.empty() && !response_queue.empty() &&
+            response_queue.front().sound_url.empty()) {
+          response_queue.front().sound_url = std::move(dropped.sound_url);
+          response_queue.front().volume = dropped.volume;
+        }
+      }
+    } else {
+      state.queue_not_full.wait(lock, [&]() {
+        return response_queue.size() < max_queue_size || !state.running;
+      });
+    }
     if (!state.running) {
       return;
     }
@@ -614,6 +636,22 @@ int main(int argc, char *argv[]) {
           }
           if (msg.type == ws::MessageType::Open) {
             Log(state, "WebSocket connection established");
+            // Images queued on a previous connection are stale, and the new
+            // server session starts its own send/ACK sequence. Keeping them
+            // would leave us permanently that many images behind.
+            size_t stale_dropped = 0;
+            {
+              std::lock_guard<std::mutex> lock(queue_mutex);
+              stale_dropped = std::erase_if(
+                  response_queue,
+                  [](const ResponseData &r) { return r.counter > 0; });
+            }
+            if (stale_dropped > 0) {
+              std::cerr << "Reconnected: dropped " << stale_dropped
+                        << " image(s) queued on the previous connection"
+                        << std::endl;
+              state.queue_not_full.notify_all();
+            }
             json::Value client_info;
             client_info["firmware_version"] = FIRMWARE_VERSION;
             client_info["firmware_type"] = FIRMWARE_TYPE;
